@@ -312,7 +312,7 @@
 	],
 	"stations":[
 		{ "name":"Dark Phoenix City / USB Milliways", "x": -9410.744, "y": 1.400, "z": -139.0000, "cochranes":1597.668, "market":2 },
-		{ "name":"Xanadu City", "x": 2334.340826, "y": -8982.500000, "z": -223.602000, "market":2 }
+		{ "name":"Xanadu City", "x": 2334.340826, "y": -8982.500000, "z": -223.602000, "cochranes":1025, "market":2 }
 	]},
 {
 "name": "Tholian",
