@@ -20,7 +20,7 @@
 
   date_modified="2018-02-27 09:02"
 
-  version="1.64">
+  version="1.65">
 
     <description trim="y">
 
@@ -1464,6 +1464,13 @@ local PI            = 3.1415926535898
 local PARSEC        = 3085659622.014257
 local LIGHTSPEED    = 29.979246
 local COCHRANE      = 1298.737508
+-- The cochrane field. See Cochranes() for what these mean.
+local COCH_UNIT     = 12927.238 / 40
+local COCH_RING     = 200.0
+local COCH_R0       = 9000.0
+local COCH_Z_FULL   = 250.0
+local COCH_Z_NONE   = 500.0
+local COCH_FLOOR    = 1.0
 local DATAFILE      = "atsdata.json" -- This file must be in the MUSHClient\worlds\plugins directory.
 local CUST_DATAFILE = "atscustom.csv" -- If exists, adds this data to the end of the data structure. -- Deprecated
 local VERSION_URL   = "http://qon.pennmush.org/ats/beta/versioninfo.lua" 
@@ -1967,8 +1974,8 @@ function newtraceheading(yaw, pitch, source, speed)
         Debug("NTH() Possible match: %s (%fd) ",space_objs[i].name, p.id1 / p.r1 )
         p.name = space_objs[i].name
         p.type = space_objs[i].type
-        p.eta = spd and get_eta(sx, sy, sz, p.x1, p.y1, p.z1, spd, C(i), C(srcid)) or nil
-        p.time = spd and xyz2range(sx,sy,sz,p.x1,p.y1,p.z1) / Velocity(spd,C(i), C(srcid)) or nil
+        p.eta = spd and get_eta(sx, sy, sz, p.x1, p.y1, p.z1, spd) or nil
+        p.time = spd and TravelTime(sx, sy, sz, p.x1, p.y1, p.z1, spd) or nil
         p.deviation = p.id1 or 1 / p.r1 or 1
         results[#results+1] = p
       end
@@ -2014,25 +2021,17 @@ end -- function()
 
 
 --[[
--- get_eta(x1,y1,z1,x2,y2,z2,speed) Based on two given coordinates at warp (speed), estimate ETA.
--- This is NOT perfect, it's a ballpark estimate.. becuase we have no way to calculate exact cochranes, we use the average universal cochrane of 1298.737508
+-- get_eta(x1,y1,z1,x2,y2,z2,speed) Based on two given coordinates (GRC) at warp (speed), estimate ETA.
+-- It follows the cochranes along the way, see TravelTime(). It doesn't count the time you spend accelerating.
 -- This function is/was heavily based on code from aspace\space_set.c. Specifically the do_set_eta function.
 -- All credit goes to Atuarre @ TrekMUSH for it.
 --]]
-function get_eta(x1,y1,z1,x2,y2,z2,speed, c1, c2)
-  local sqrt = math.sqrt
-
-  local dx = x2 - x1
-  local dy = y2 - y1
-  local dz = z2 - z1
-  
+function get_eta(x1,y1,z1,x2,y2,z2,speed)
   if  (speed < 1.0) then
     return "ETA: Speed too low to calculate."
-  else 
-    speed = Velocity(speed, c1 or nil, c2 or nil)
   end
   
-  return timestring((sqrt(dx * dx + dy * dy + dz * dz) / speed ))
+  return timestring(TravelTime(x1, y1, z1, x2, y2, z2, speed))
 end
 --[[
 -- xyheading(x1,y1,z1,x2,y2,z2) returns yaw and pitch to get from X1 to X2
@@ -2322,14 +2321,52 @@ end
   end
 
 
-function Velocity(speed, c1, c2)
-  c1 = c1 or COCHRANE
-  c2 = c2 or COCHRANE
-  local c3 = (c1 + c2) * 0.5
-  local vel = speed^3.333333 * c3 * LIGHTSPEED / PARSEC
- 
-  return vel
- end
+--[[
+-- Cochranes(x,y,z) returns the cochranes at a given XYZ (GRC, in parsecs).
+-- This is ATS's own cochrane field, not the stock aspace one. It is a wave that repeats every 200 PC out from the
+-- galactic center (969.5 at the slowest, 1615.9 at the fastest). Z doesn't matter until you are more than 250 PC
+-- above or below the galactic plane. From there it drops in a straight line to nothing at 500 PC, and the game
+-- never gives you less than 1.
+-- Worked out from helm stat and sensor readings, which it matches to a fraction of a percent.
+-- Only above the plane was flown, below is assumed to be the same.
+--]]
+function Cochranes(x, y, z)
+  local r = math.sqrt(x * x + y * y)
+  local c = COCH_UNIT * (4 + math.cos(2 * math.pi * (r - COCH_R0) / COCH_RING))
+  local fade = (COCH_Z_NONE - math.abs(z)) / (COCH_Z_NONE - COCH_Z_FULL)
+  
+  if (fade < 1.0) then
+    c = c * math.max(fade, 0.0)
+  end
+  
+  return math.max(c, COCH_FLOOR)
+end
+
+-- Velocity(speed, c) returns PC/s at warp (speed) in (c) cochranes. Without (c), it uses the average universal cochrane.
+function Velocity(speed, c)
+  return speed^3.333333 * (c or COCHRANE) * LIGHTSPEED / PARSEC
+end
+
+--[[
+-- TravelTime(x1,y1,z1,x2,y2,z2,speed) returns the seconds it takes to fly straight from XYZ1 to XYZ2 (GRC) at warp (speed).
+-- The cochranes change along the way, so instead of averaging both ends we walk the line in steps of 4 PC
+-- (never less than 4 steps or more than 4000) and fly each step at the cochranes in the middle of it.
+-- 4 PC is 50 steps for every wave of the cochrane field, which is good to about 0.01%. See Cochranes().
+-- This is time at speed only. It doesn't count the time you spend accelerating.
+--]]
+function TravelTime(x1, y1, z1, x2, y2, z2, speed)
+  local range = xyz2range(x1, y1, z1, x2, y2, z2)
+  local steps = math.max(4, math.min(4000, math.ceil(range / 4)))
+  local dx, dy, dz = (x2 - x1) / steps, (y2 - y1) / steps, (z2 - z1) / steps
+  local sum = 0
+  
+  for i = 1, steps do
+    local f = i - 0.5
+    sum = sum + 1 / Cochranes(x1 + dx * f, y1 + dy * f, z1 + dz * f)
+  end
+  
+  return (range / steps) * sum / Velocity(speed, 1)
+end
 
 -- Given a vector, normalize to a unit
 function normalize(x,y,z)
@@ -2740,7 +2777,6 @@ function fun_fromto(name, _ , wildcards)
   local dRef = findplanetbyname(tostring(wildcards[2]))
   local pname, px, py, pz, pq = nil, 0, 0, 0, nil
   local range, speed = 0, tonumber(wildcards[3] or 16.06)
-  local pc = COCHRANE
   local eta, dq, gate, sRef = 0, nil, { }, nil
   
   if (not dRef) then
@@ -2758,7 +2794,6 @@ function fun_fromto(name, _ , wildcards)
     px = tonumber(tmp)
     py = tonumber(GetVariable("GRCY") or 0)
     pz = tonumber(GetVariable("GRCZ") or 0 )
-    pc = tonumber(GetVariable("COCHRANE") or 0)
     pname = "HERE"
   else
     sRef = findplanetbyname(wildcards[1])
@@ -2766,15 +2801,14 @@ function fun_fromto(name, _ , wildcards)
       Note("Could not find starting location.")
       return
     end
-    px, py, pz, pc = X(sRef), Y(sRef), Z(sRef), C(sRef)
+    px, py, pz = X(sRef), Y(sRef), Z(sRef)
     pname = space_objs[sRef].name
   end
   
  pq = xyz2quadrant(px, py, pz)
  dq = xyz2quadrant(X(dRef), Y(dRef), Z(dRef))
  range = xyz2range(px, py, pz, X(dRef), Y(dRef), Z(dRef))
- eta = range / Velocity(speed, pc, C(dRef)) 
- --Debug("Range: %f, Vel: %f, ETA: %f: C1: %f C2: %f", range, Velocity(speed, pc, C(dref)), eta, pc, C(dRef))
+ eta = TravelTime(px, py, pz, X(dRef), Y(dRef), Z(dRef), speed)
  
  if (range < 1) then
     AnsiNote(ANSI(1,37), "You are there.")
@@ -2786,7 +2820,7 @@ function fun_fromto(name, _ , wildcards)
    if (dq == "Gamma") then -- So is target. Head directly there.
       AnsiNote(string.format("%sFrom %s%s %sto %s%s [%.3f] %s %sat %sw%.3f:\n\r%sHead directly there.",  ANSI(1,37), 
               ANSI(22,33), pname, ANSI(1,37), ANSI(22,32), space_objs[dRef].name, range, timestring(eta), ANSI(1,37), ANSI(22,36), speed, ANSI(1,37)))
-      local s = bordercrossings(px, py, pz, X(dRef), Y(dRef), Z(dRef), Velocity(speed, C(sRef), C(dRef)))
+      local s = bordercrossings(px, py, pz, X(dRef), Y(dRef), Z(dRef), speed)
       if (s) then  
         AnsiNote (ANSI (1, 37),s)
       end
@@ -2794,14 +2828,14 @@ function fun_fromto(name, _ , wildcards)
     else
       local wormhole = space_objs[findplanetbyname("Idran")]
       local r = xyz2range(px, py, pz, wormhole.x, wormhole.y, wormhole.z)
-      local weta = r / Velocity(speed, pc, wormhole.cochranes)
+      local weta = TravelTime(px, py, pz, wormhole.x, wormhole.y, wormhole.z, speed)
       
       AnsiNote(string.format("%sFrom %s%s %sto %s%s [%.3f] %s %sat %sw%.3f:\n\r%sUse %sWormhole%s at %sIdran X [%.3f] %s%s and then\r\n\r\n",  ANSI(1,37), 
               ANSI(22,33), pname, ANSI(1,37), ANSI(22,32), space_objs[dRef].name, range,    
               timestring(eta), ANSI(1,37), ANSI(22,36), speed, ANSI(22, 36), ANSI(1,33), ANSI(22,36), ANSI(1,36), r, timestring(weta), ANSI(22,36)))
           
       local t = { "Bajor", wildcards[2], speed }
-      local s = bordercrossings(px, py, pz, X(wormhole), Y(wormhole), Z(wormhole), Velocity(speed, C(sRef), C(wormhole)))
+      local s = bordercrossings(px, py, pz, X(wormhole), Y(wormhole), Z(wormhole), speed)
       if (s) then AnsiNote(ANSI(1,37), s) end
       fun_fromto("Quiet",_,t)
       return
@@ -2819,7 +2853,7 @@ function fun_fromto(name, _ , wildcards)
     elseif (pq == "Beta" or pq == "Alpha") then -- We're not in the GQ, but want to be.
       local wormhole = space_objs[findplanetbyname("Bajor")]
       local r = xyz2range(px, py, pz, wormhole.x, wormhole.y, wormhole.z)
-      local weta = r / Velocity(speed, pc, wormhole.cochranes)
+      local weta = TravelTime(px, py, pz, wormhole.x, wormhole.y, wormhole.z, speed)
       AnsiNote(string.format("%sFrom %s%s %sto %s%s [%.3f] %s %sat %sw%.3f:\n\r%sUse %sWormhole%s near %sBajor [%.3f] %s%s and then\r\n\r\n",  ANSI(1,37), 
               ANSI(22,33), pname, ANSI(1,37), ANSI(22,32), space_objs[dRef].name, range,    
               timestring(eta), ANSI(1,37), ANSI(22,36), speed, ANSI(22, 36), ANSI(1,33), ANSI(22,36), ANSI(1,36), r, timestring(weta), ANSI(22,36)))
@@ -2841,8 +2875,8 @@ function fun_fromto(name, _ , wildcards)
   for  i = 1, #gate  do -- gate[x].range is range from start to gate, gate[x].destrange is range from destination to gate.
     gate[i].range = xyz2range(px, py, pz, gate[i].x, gate[i].y, gate[i].z)
     gate[i].destrange = xyz2range(X(dRef), Y(dRef), Z(dRef), gate[i].x, gate[i].y, gate[i].z)
-    gate[i].eta = gate[i].range / Velocity(speed, pc, gate[i].cochranes)
-    gate[i].desteta = gate[i].destrange / Velocity(speed, C(dRef), gate[i].cochranes)
+    gate[i].eta = TravelTime(px, py, pz, gate[i].x, gate[i].y, gate[i].z, speed)
+    gate[i].desteta = TravelTime(gate[i].x, gate[i].y, gate[i].z, X(dRef), Y(dRef), Z(dRef), speed)
   end
   
   local sresult, dresult = 1,1
@@ -2862,8 +2896,8 @@ function fun_fromto(name, _ , wildcards)
   local geta = gate[sresult].eta + gate[dresult].desteta
   
   if ((geta - eta) < -300 and sresult ~= dresult) then
-    local bc1 = bordercrossings(px, py, pz, gate[sresult].x, gate[sresult].y, gate[sresult].z, Velocity(speed, pc, gate[sresult].cochranes))
-    local bc2 = bordercrossings(gate[dresult].x, gate[dresult].y, gate[dresult].z, X(dRef), Y(dRef), Z(dRef), Velocity(speed, gate[dresult].cochranes, C(dRef)))
+    local bc1 = bordercrossings(px, py, pz, gate[sresult].x, gate[sresult].y, gate[sresult].z, speed)
+    local bc2 = bordercrossings(gate[dresult].x, gate[dresult].y, gate[dresult].z, X(dRef), Y(dRef), Z(dRef), speed)
     local str1 = ""
     if (name ~="Quiet") then
       str1 = string.format("%sFrom %s%s %sto %s%s [%.3f] %s %sat %sw%.3f:\n\r\n\r",  
@@ -2887,10 +2921,10 @@ function fun_fromto(name, _ , wildcards)
      return
   else
     local str1 = string.format("%sFrom %s%s %sto %s%s [%.3f] %s %sat %sw%.3f [%.3f]:\n\r%sHead directly there.",  
-        ANSI(1,37), ANSI(22,33), pname, ANSI(1,37), ANSI(22,32), space_objs[dRef].name, range, timestring(eta), ANSI(1,37), ANSI(22,36), speed, Velocity(speed, pc, C(dRef)), ANSI(1,37))
+        ANSI(1,37), ANSI(22,33), pname, ANSI(1,37), ANSI(22,32), space_objs[dRef].name, range, timestring(eta), ANSI(1,37), ANSI(22,36), speed, range / eta, ANSI(1,37))
     AnsiNote(str1)
        
-    local s = bordercrossings(px, py, pz, X(dRef), Y(dRef), Z(dRef), Velocity(speed, C(sRef), C(dRef)))
+    local s = bordercrossings(px, py, pz, X(dRef), Y(dRef), Z(dRef), speed)
     if (s) then  
       AnsiNote (ANSI (1, 37),s)
     end
@@ -2900,7 +2934,7 @@ function fun_fromto(name, _ , wildcards)
    
 end
 
-local function best_route(px, py, pz, pc, speed, dx, dy, dz, dc)
+local function best_route(px, py, pz, speed, dx, dy, dz)
   local gate = { }
   local known_conduits = {"Boreth", "Magna Roma", "Elosian City", "Usho Prime", "Zausta VI", "Clispau IX", "Latinum Galleria", "Thieurrull" }
   local quadrant = xyz2quadrant(px, py, pz)
@@ -2913,8 +2947,8 @@ local function best_route(px, py, pz, pc, speed, dx, dy, dz, dc)
       gate[i].quadrant = xyz2quadrant(gate[i].x, gate[i].y, gate[i].z)
       gate[i].range = xyz2range(px, py, pz, gate[i].x, gate[i].y, gate[i].z)
       gate[i].destrange = xyz2range(dx, dy, dz, gate[i].x, gate[i].y, gate[i].z)
-      gate[i].eta = gate[i].range / Velocity(speed, pc, gate[i].cochranes)
-      gate[i].desteta = gate[i].destrange / Velocity(speed, dc, gate[i].cochranes)
+      gate[i].eta = TravelTime(px, py, pz, gate[i].x, gate[i].y, gate[i].z, speed)
+      gate[i].desteta = TravelTime(gate[i].x, gate[i].y, gate[i].z, dx, dy, dz, speed)
     end
   end
   
@@ -2958,7 +2992,7 @@ local function best_route(px, py, pz, pc, speed, dx, dy, dz, dc)
   end
 end
 
-function bordercrossings(sx, sy, sz, dx, dy, dz, velocity)
+function bordercrossings(sx, sy, sz, dx, dy, dz, speed)
  local crossings = {}
  local r = xyz2range(sx, sy, sz, dx, dy, dz)
  
@@ -2972,9 +3006,9 @@ end
      local p = intersection(sx, sy, sz, dx, dy, dz, px, py, pz, border_objs[i].radius)
      if (p.intersections > 0) then
           p.name = border_objs[i].name
-          p.eta1 = p.r1 / velocity
+          p.eta1 = TravelTime(sx, sy, sz, p.x1, p.y1, p.z1, speed)
           if (p.intersections == 2) then
-            p.eta2 = p.r2 / velocity
+            p.eta2 = TravelTime(sx, sy, sz, p.x2, p.y2, p.z2, speed)
           end
           crossings[#crossings+1] = p
      end
@@ -3755,7 +3789,7 @@ function fun_best_route(_, _ , wildcards)
   local pname, px, py, pz, pq = nil, 0, 0, 0, nil
   local dx, dy, dz, dq = X(dRef) or 0, Y(dRef) or 0, Z(dRef) or 0, nil
   local range, speed = 0,0
-  local pc, dc, sRef, eta = COCHRANE, COCHRANE, nil, 0
+  local sRef, eta = nil, 0
   local twcrange, twceta, twcyaw, twcpitch = 0, 0, 0, 0
   local route = { }
   local s = nil -- Temp variable we'll need later.
@@ -3791,7 +3825,6 @@ function fun_best_route(_, _ , wildcards)
     px = tonumber(tmp)
     py = tonumber(GetVariable("GRCY") or 0)
     pz = tonumber(GetVariable("GRCZ") or 0 )
-    pc = tonumber(GetVariable("COCHRANE") or 0)
     pname = "HERE"
   else
     sRef = findplanetbyname(wildcards[1])
@@ -3799,15 +3832,14 @@ function fun_best_route(_, _ , wildcards)
       ColourNote("red", "", "Could not find starting location.")
       return
     end
-    px, py, pz, pc = X(sRef), Y(sRef), Z(sRef), C(sRef)
+    px, py, pz = X(sRef), Y(sRef), Z(sRef)
     pname = space_objs[sRef].name
   end
   Debug("Attemting to find best route from %s to %s", pname, space_objs[dRef].name)
  pq = xyz2quadrant(px, py, pz)
  dq = xyz2quadrant(dx, dy, dz)
- dc = space_objs[dRef].cochranes
  range = xyz2range(px, py, pz, dx, dy, dz)
- eta = range / Velocity(speed, pc, dc) 
+ eta = TravelTime(px, py, pz, dx, dy, dz, speed)
  
  if (range < 1) then
     AnsiNote(ANSI(1,37), "You are there.")
@@ -3817,28 +3849,28 @@ function fun_best_route(_, _ , wildcards)
  -- Gamma Quadrant check.
  if (pq == "GQ" and dq == "GQ") then -- Both in GQ, head directly there.
       Debug("Both in GQ, head straight there.")
-      s = bordercrossings(px, py, pz, dx, dy, dz, Velocity(speed, pc, dc)) or nil
+      s = bordercrossings(px, py, pz, dx, dy, dz, speed) or nil
       route[#route+1] = {name = space_objs[dRef].name, x = dx, y = dy, z = dz, eta = eta, range = range, wh = false, sg = false, bc = s or nil }
   elseif(pq == "GQ" and dq ~="GQ") then -- We're in the GQ, but destination isn't.. need to use wormhole.
     Debug("WTF are you doing in the GQ!?")
     local wormhole = space_objs[findplanetbyname("Idran")]
     local r = xyz2range(px, py, pz, wormhole.x, wormhole.y, wormhole.z)
-    local weta = r / Velocity(speed, pc, wormhole.cochranes)
+    local weta = TravelTime(px, py, pz, wormhole.x, wormhole.y, wormhole.z, speed)
     eta = weta
     range = r
-    s = bordercrossings(px, py, pz, X(wormhole), Y(wormhole), Z(wormhole), Velocity(speed, C(sRef), C(wormhole)))
+    s = bordercrossings(px, py, pz, X(wormhole), Y(wormhole), Z(wormhole), speed)
     route[#route+1] = { name = wormhole.name, x = wormhole.x, y = wormhole.y, z = wormhole.z, eta = weta, range = range, wh = "Bajor / Wormhole-BQ", sg = nil, bc = s or nil}
     -- Okay, we have our route from soure to the GQ side of the WH, now find best route from BQ to destination
     wormhole = space_objs[findplanetbyname("Bajor")]
     r = xyz2range(wormhole.x, wormhole.y, wormhole.z, dx, dy, dz)
-    weta = r / Velocity(speed, wormhole.cochranes, space_objs[dRef].cochranes)
+    weta = TravelTime(wormhole.x, wormhole.y, wormhole.z, dx, dy, dz, speed)
     
-    local seta, sr, deta, dr, sresult, dresult = best_route(wormhole.x, wormhole.y, wormhole.z, wormhole.cochranes, speed, dx, dy, dz, dc)
+    local seta, sr, deta, dr, sresult, dresult = best_route(wormhole.x, wormhole.y, wormhole.z, speed, dx, dy, dz)
      
     if ((seta + deta) < weta) then -- Gate route is faster
-      s = bordercrossings(wormhole.x, wormhole.y, wormhole.z, space_objs[sresult].x, space_objs[sresult].y, space_objs[sresult].z, Velocity(speed, wormhole.cochranes, space_objs[sresult].cochranes))
+      s = bordercrossings(wormhole.x, wormhole.y, wormhole.z, space_objs[sresult].x, space_objs[sresult].y, space_objs[sresult].z, speed)
       route[#route+1] = { name = space_objs[sresult].name, x = space_objs[sresult].x, y = space_objs[sresult].y,z = space_objs[sresult].z, range = sr, eta = seta, sg = false, bc = s or nil }
-      s = bordercrossings(space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z, dx, dy, dz, Velocity(speed, space_objs[dresult].cochranes, dc))
+      s = bordercrossings(space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z, dx, dy, dz, speed)
       twcrange = xyz2range(space_objs[sresult].x, space_objs[sresult].y,space_objs[sresult].z, space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z)
       twceta = twcrange / (.75 * LIGHTSPEED)
       twcyaw, twcpitch = xyzheading(space_objs[sresult].x, space_objs[sresult].y, space_objs[sresult].z, space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z)
@@ -3848,9 +3880,9 @@ function fun_best_route(_, _ , wildcards)
       eta = eta + seta + deta + twceta
       range = range + sr + dr 
     else -- Head straight there
-      s = bordercrossings(wormhole.x, wormhole.y, wormhole.z, dx, dy, dz, Velocity(speed, wormhole.cochranes, dc))
+      s = bordercrossings(wormhole.x, wormhole.y, wormhole.z, dx, dy, dz, speed)
       r = xyz2range(wormhole.x, wormhole.y, wormhole.z, dx, dy, dz)
-      weta = r / Velocity(speed, wormhole.cochranes, dc)
+      weta = TravelTime(wormhole.x, wormhole.y, wormhole.z, dx, dy, dz, speed)
       route[#route+1] = { name = space_objs[dRef].name, x = dx, y = dy, z = dz, eta = weta, range = r, bc = s or nil, sg = false, wh = false }
       eta = eta + weta
       range = range + r
@@ -3859,12 +3891,11 @@ function fun_best_route(_, _ , wildcards)
     Debug("GQ sucks. Why go there?")
     local wormhole = space_objs[findplanetbyname("Bajor")]
     local r = xyz2range(px, py, pz, wormhole.x, wormhole.y, wormhole.z)
-    local weta = r / Velocity(speed, pc, wormhole.cochranes)
-    local seta, sr, deta, dr, sresult, dresult = best_route(px, py, pz, pc, speed, wormhole.x, wormhole.y, wormhole.z, wormhole.cochranes)
+    local weta = TravelTime(px, py, pz, wormhole.x, wormhole.y, wormhole.z, speed)
+    local seta, sr, deta, dr, sresult, dresult = best_route(px, py, pz, speed, wormhole.x, wormhole.y, wormhole.z)
      
     if ((seta + deta - weta) < -150) then -- Gate route is faster
-      s = bordercrossings(px, py, pz, space_objs[sresult].x, space_objs[sresult].y, space_objs[sresult].z, 
-              Velocity(speed, pc, space_objs[sresult].cochranes))
+      s = bordercrossings(px, py, pz, space_objs[sresult].x, space_objs[sresult].y, space_objs[sresult].z, speed)
       route[#route+1] = { name = space_objs[sresult].name, x = space_objs[sresult].x, y = space_objs[sresult].y,z = space_objs[sresult].z, 
               range = sr, eta = seta, sg = false, bc = s or nil }
       s = nil
@@ -3877,10 +3908,10 @@ function fun_best_route(_, _ , wildcards)
       -- Add the Stargate ranges / ETAs to our totals
       eta = seta + deta
       range = sr + dr
-      s = bordercrossings(space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z, wormhole.x, wormhole.y, wormhole.z, Velocity(speed, space_objs[dresult].cochranes, wormhole.cochranes))
+      s = bordercrossings(space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z, wormhole.x, wormhole.y, wormhole.z, speed)
       route[#route+1] = { name = wormhole.name, x = wormhole.x, y = wormhole.y, z = wormhole.z, eta = deta, range = dr, wh = "Idran X / Wormhole-GQ", sg = nil, bc = s or nil}
     else -- Head straight there
-      s = bordercrossings(px, py, pz, wormhole.x, wormhole.y, wormhole.z, Velocity(speed, wormhole.cochranes, pc))
+      s = bordercrossings(px, py, pz, wormhole.x, wormhole.y, wormhole.z, speed)
       route[#route+1] = { name = wormhole.name, x = wormhole.x, y = wormhole.y, z = wormhole.z, eta = weta, range = range, wh = "Idran X / Wormhole-GQ", sg = nil, bc = s or nil}
       eta = weta
       range = r
@@ -3888,20 +3919,20 @@ function fun_best_route(_, _ , wildcards)
     -- Ok now we are at the wormhole, in the GQ, we can go straight there.
     wormhole = space_objs[findplanetbyname("Idran X")]
     r = xyz2range(wormhole.x, wormhole.y, wormhole.z, dx, dy, dz)
-    weta = r / Velocity(speed, wormhole.cochranes, space_objs[dRef].cochranes)
-    s = bordercrossings(wormhole.x, wormhole.y,wormhole.z, dx, dy, dz, Velocity(speed, wormhole.cochranes, dc))
+    weta = TravelTime(wormhole.x, wormhole.y, wormhole.z, dx, dy, dz, speed)
+    s = bordercrossings(wormhole.x, wormhole.y,wormhole.z, dx, dy, dz, speed)
     route[#route+1] = { name = space_objs[dRef].name, x = dx, y = dy, z = dz, eta = weta, range = r, wh = false, sg = false, bc = s or nil }
     eta = eta + weta + twceta
     range = range + r
   else -- Nothing to do with GQ, check gates and move on with our life.
     Debug("No GQ. Easy life!")
-    local seta, sr, deta, dr, sresult, dresult = best_route(px, py, pz, pc, speed, dx, dy, dz, dc)
+    local seta, sr, deta, dr, sresult, dresult = best_route(px, py, pz, speed, dx, dy, dz)
     
     if ((seta + deta - eta) < -150) then -- Gate is faster, build the route
        Debug("I think Gate %s->%s is faster", space_objs[sresult].name, space_objs[dresult].name)
-       s = bordercrossings(px, py, pz, space_objs[sresult].x, space_objs[sresult].y, space_objs[sresult].z, Velocity(speed, pc, space_objs[sresult].cochranes))
+       s = bordercrossings(px, py, pz, space_objs[sresult].x, space_objs[sresult].y, space_objs[sresult].z, speed)
       route[#route+1] = { name = space_objs[sresult].name, x = space_objs[sresult].x, y = space_objs[sresult].y,z = space_objs[sresult].z, range = sr, eta = seta, sg = false, bc = s or nil }
-      s = bordercrossings(space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z, dx, dy, dz, Velocity(speed, space_objs[dresult].cochranes, dc))
+      s = bordercrossings(space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z, dx, dy, dz, speed)
       
       twcrange = xyz2range(space_objs[sresult].x, space_objs[sresult].y,space_objs[sresult].z, space_objs[dresult].x, space_objs[dresult].y, space_objs[dresult].z)
       twceta = twcrange / (.75 * LIGHTSPEED)
@@ -3912,15 +3943,16 @@ function fun_best_route(_, _ , wildcards)
       eta = seta + deta + twceta
       range = sr + dr
     else -- Head directly there
-      s = bordercrossings(px, py, pz, dx, dy, dz, Velocity(speed, pc, dc))
+      s = bordercrossings(px, py, pz, dx, dy, dz, speed)
       if (borRef) then
         local wx, wy, wz, wprange, wprange2 = border_avoid({px, py, pz}, {dx, dy, dz}, wildcards.border)
         if (wx) then -- We have a waypoint, let's make use of it
-          local wpeta = wprange / Velocity(speed, pc, dc)
-          local wpeta2 = wprange2 / Velocity(speed, pc, dc)
-          s = bordercrossings(px,py,pz, wx, wy, wz, Velocity(speed,pc,dc))
+          local gx, gy, gz = wx + frame.x, wy + frame.y, wz + frame.z -- The waypoint comes back in our frame, TravelTime() wants GRC
+          local wpeta = TravelTime(px, py, pz, gx, gy, gz, speed)
+          local wpeta2 = TravelTime(gx, gy, gz, dx, dy, dz, speed)
+          s = bordercrossings(px,py,pz, wx, wy, wz, speed)
           route[#route+1] = {name = string.format("WP: %.3f %.3f %.3f", wx, wy, wz), x = wx, y = wy, z = wz, eta = wpeta, range = wprange, bc = s or nil, sg = false, wh = false }
-          s = bordercrossings(wx, wy, wz, dx, dy, dz, Velocity(speed,pc,dc))
+          s = bordercrossings(wx, wy, wz, dx, dy, dz, speed)
           route[#route+1] = {name = space_objs[dRef].name, x = dx, y = dy, z = dz, eta = wpeta2, range = wprange2, bc = s or nil, sg = false, wh = false }
           eta = wpeta + wpeta2
           range = wprange + wprange2
@@ -4879,8 +4911,8 @@ function traceheading_from_coords(yaw, pitch, sx, sy, sz, speed)
         Debug("NTHFC() Possible match: %s (%fd) ",space_objs[i].name, p.id1 / p.r1 )
         p.name = space_objs[i].name
         p.type = space_objs[i].type
-        p.eta = get_eta(sx, sy, sz, p.x1, p.y1, p.z1, speed, C(i), COCHRANE)
-        p.time = xyz2range(sx,sy,sz,p.x1,p.y1,p.z1) / Velocity(speed, C(i), COCHRANE) 
+        p.eta = get_eta(sx, sy, sz, p.x1, p.y1, p.z1, speed)
+        p.time = TravelTime(sx, sy, sz, p.x1, p.y1, p.z1, speed)
         p.deviation = p.id1 or 1 / p.r1 or 1
         results[#results+1] = p
       end
