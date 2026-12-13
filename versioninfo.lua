@@ -43,7 +43,7 @@ version_info =
 	},
 	["NavcompData"] = 
 	{
-		name = "NavComp Database", version = 2.20, page = "http://plugins.zens-world.org/",
+		name = "NavComp Database", version = 2.21, page = "http://plugins.zens-world.org/",
 		filename = "atsdata.json",  
 	},
     ["f92c816b178f0707847fcd1d"] =
