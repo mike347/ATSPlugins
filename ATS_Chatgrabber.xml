@@ -14,9 +14,9 @@
     language="Lua"
     purpose="Move channels to a miniwindow"
     date_written="2010-04-04"
-    date_modified="2015-01-04"
+    date_modified="2026-12-17"
     requires="4.84"
-    version="2.30"
+    version="2.31"
     save_state="y"
     >
 
@@ -453,6 +453,38 @@ function OnPluginDisable ()
     WindowShow( Win, false )
 end -- function OnPluginDisable
 
+-- Split one styled run into plain and URL parts. URL positions are offsets into the whole message
+-- (see fillBuffer), so a URL that was wrapped across several display lines is still recognised on every line.
+function split_style(style, urls)
+    local text = style.text
+    if (not urls or not style.off or #text == 0) then
+        return { { text = text } }
+    end
+    local a = style.off
+    local b = a + #text - 1
+    local parts, cur = { }, a
+    for _, u in ipairs(urls) do
+        if (u.stop >= a and u.start <= b) then
+            local s = math.max(u.start, a)
+            local e = math.min(u.stop, b)
+            if (s > cur) then
+                parts[#parts+1] = { text = text:sub(cur - a + 1, s - a) }
+            end
+            parts[#parts+1] = { text = text:sub(s - a + 1, e - a + 1), url = u }
+            cur = e + 1
+        end
+    end
+    if (cur <= b) then
+        parts[#parts+1] = { text = text:sub(cur - a + 1) }
+    end
+    if (#parts == 0) then
+        parts = { { text = text } }
+    end
+    return parts
+end -- function split_style
+
+line_hotspots = { }  -- hotspot ids created for each display line, so they can be removed when it is redrawn
+
 -- display one line
 function Display_Line (line, styles)
  
@@ -463,83 +495,82 @@ function Display_Line (line, styles)
   local fontul  = "bodyfontul" .. Win
 
 -- Delete any current hotspots.
+  for _, id in ipairs(line_hotspots[line] or { }) do
+      WindowDeleteHotspot(Win, id)
+  end
+  line_hotspots[line] = { }
   WindowDeleteHotspot(Win, "line_1_" .. tostring(line))
   WindowDeleteHotspot(Win, "line_2_" .. tostring(line))
-  --WindowDeleteHotspot(Win, "line_" .. tostring(line)) -- Probably don't need this, since we ALWAYS reuse this?
   WindowDeleteHotspot(Win, "hyperlink_" .. tostring(line))
-  
-  
   if backfill then
       WindowRectOp (Win, miniwin.rect_fill, 1, top, WINDOW_WIDTH - SCROLL_BAR_WIDTH, bottom, ColourNameToRGB("#333333"))
   end -- backfill
   
+  local links = { }  -- {x1, x2, url} for every piece of a hyperlink drawn on this display line
   if (styles) then
+    local urls = styles.urls
     for _, style in ipairs (styles) do
 		if (config_table.tooltip and timestamp and style.timestamp) then
 		else
         local width = WindowTextWidth (Win, font, style.text) -- get width of text
-        local right = left + width
-        local urls = findURLs(style.text)
-       
-        if (style.hilite or styles.hilite) then
-            WindowRectOp (Win, miniwin.rect_fill, left, top, right, bottom, ColourNameToRGB("yellow"))  -- draw background
-            WindowText (Win, font, style.text, left, top, 0, 0, ColourNameToRGB("black"))  -- draw text
+        local hilite = (style.hilite or styles.hilite)
+        if (hilite) then
+            WindowRectOp (Win, miniwin.rect_fill, left, top, left + width, bottom, ColourNameToRGB("yellow"))  -- draw background
         else
-            WindowRectOp (Win, miniwin.rect_fill, left, top, right, bottom, style.backcolour)  -- draw background
-            if(urls) then
-                local sStart = style.text:sub(1, urls.start-1)
-                local sEnd = style.text:sub(urls.stop+1, #style.text)
-                
-                local ws = WindowTextWidth(Win, font, sStart) -- Width of text BEFORE the hyperlink
-                local we = WindowTextWidth(Win, font, sEnd) -- Width of text AFTER hyperlink
-                local wh = WindowTextWidth(Win, fontul, urls.text) -- Width of the hyperlink itself
-                WindowText (Win, font, sStart, left, top, 0, 0, style.textcolour)  -- draw text
-                WindowText (Win, fontul, urls.text, (left + ws + 1), top, 0, 0, ColourNameToRGB("blue"))  -- draw text
-                WindowText (Win, font, sEnd, (left + ws + wh + 1), top, 0, 0, style.textcolour)  -- draw text
-            else    
-                WindowText (Win, font, style.text, left, top, 0, 0, style.textcolour)  -- draw text
-            end -- if url
-        end -- if hilite
-                   
+            WindowRectOp (Win, miniwin.rect_fill, left, top, left + width, bottom, style.backcolour)  -- draw background
+        end
+        local x = left
+        for _, part in ipairs(split_style(style, urls)) do
+            local isurl = (part.url ~= nil)
+            local f = fontul
+            local colour = ColourNameToRGB("blue")
+            if (not isurl) then f = font; colour = style.textcolour end
+            if (hilite) then colour = ColourNameToRGB("black") end
+            local w = WindowTextWidth (Win, f, part.text)
+            WindowText (Win, f, part.text, x, top, 0, 0, colour)  -- draw text
+            if (isurl) then
+                local last = links[#links]
+                if (last and last.url == part.url and last.x2 == x) then
+                    last.x2 = x + w  -- same URL continuing across a style change
+                else
+                    links[#links+1] = { x1 = x, x2 = x + w, url = part.url }
+                end
+            end
+            x = x + w
+        end
         left = left + width  -- advance horizontally
 		end -- first
     end -- for each style run        
   end -- if  styles
-  local text = GetLineText(styles,true)
-  local urls = findURLs(text)
-  if (urls and urls.start) then -- Special case for making clickable hyperlinks
-    local sStart = text:sub(1, urls.start-1)
-    local sEnd = text:sub(urls.start, urls.stop)
-    
-    local ws = WindowTextWidth(Win, font, sStart) -- Width of text BEFORE the hyperlink
-    local we = WindowTextWidth(Win, font, sEnd) -- Width of text AFTER hyperlink
-    local wh = WindowTextWidth(Win, font, urls.text) -- Width of the hyperlink itself
-    --Note(string.format("%s: WS:%d, WE:%d, WH: %d,%s/%s", urls.text, ws, we, wh, sStart, sEnd))
-    
-    if (timestamp and styles[1].text and config_table.tooltip) then -- Ugh, tooltip AND hyperlink
-        WindowAddHotspot(Win, "line_1_" .. tostring(line), TEXT_INSET, top, TEXT_INSET + ws, bottom, 
-            "", "", "MouseDown", "CancelMouseDown", "MouseUp", styles[1].text .. "Start", 
-            miniwin.cursor_ibeam, 0)
-        WindowScrollwheelHandler(Win, "line_1_" .. tostring(line), "wheel_move")
-    end
-    WindowAddHotspot(Win, "hyperlink_" .. tostring(line), TEXT_INSET + ws + 1, top, (TEXT_INSET + ws + 1 + wh), bottom, "", "", "MouseDown", "", "", styles[1].text .. " Click to open",
-        0, 0)
-    WindowScrollwheelHandler(Win, "hyperlink_" .. tostring(line), "wheel_move")
-    URL_table["hyperlink_" .. tostring(line)] = urls.text -- Insert into our table for later use
 
-    if ((ws +1 + we) < left and timestamp and styles[1].text and config_table.tooltip) then -- If there is text left, add another hotspot to cover it.
-        WindowAddHotspot(Win, "line_2_" .. tostring(line), we + 1, top, left, bottom, 
-            "", "", "MouseDown", "CancelMouseDown", "MouseUp", styles[1].text .. "End", 
-            miniwin.cursor_ibeam, 0)
-        WindowScrollwheelHandler(Win, "line_2_" .. tostring(line), "wheel_move")
-    end
-  else
-    if (timestamp and styles[1].text and config_table.tooltip) then
-	  WindowAddHotspot(Win, "line_" .. tostring(line), TEXT_INSET, top, left, bottom, 
-            "", "", "MouseDown", "CancelMouseDown", "MouseUp", styles[1].text, 
-            miniwin.cursor_ibeam, 0)
-      WindowScrollwheelHandler(Win, "line_" .. tostring(line), "wheel_move")
-	end
+  local function add_hotspot(id, x1, x2, tip, cursor, mouseup)
+      WindowAddHotspot(Win, id, x1, top, x2, bottom, "", "", "MouseDown", mouseup and "CancelMouseDown" or "", mouseup and "MouseUp" or "", tip, cursor, 0)
+      WindowScrollwheelHandler(Win, id, "wheel_move")
+      table.insert(line_hotspots[line], id)
+  end
+
+  local tip = nil
+  if (styles and timestamp and styles[1] and styles[1].text and config_table.tooltip) then
+      tip = styles[1].text
+  end
+
+  -- Hotspots: one per hyperlink piece (every piece opens the WHOLE url), and tooltip/copy hotspots for the gaps between them.
+  local cursor = TEXT_INSET
+  for k, l in ipairs(links) do
+      if (tip and l.x1 > cursor) then
+          add_hotspot("line_" .. k .. "_" .. tostring(line), cursor, l.x1, tip, miniwin.cursor_ibeam, true)
+      end
+      local id = "hyperlink_" .. tostring(line) .. "_" .. k
+      add_hotspot(id, l.x1, l.x2, "Click to open: " .. l.url.text, miniwin.cursor_hand, false)
+      URL_table[id] = l.url.text -- Insert into our table for later use
+      cursor = l.x2
+  end
+  if (tip and left > cursor) then
+      if (#links == 0) then
+          add_hotspot("line_" .. tostring(line), TEXT_INSET, left, tip, miniwin.cursor_ibeam, true)
+      else
+          add_hotspot("line_" .. (#links + 1) .. "_" .. tostring(line), cursor, left, tip, miniwin.cursor_ibeam, true)
+      end
   end
 end -- Display_Line
 
@@ -650,6 +681,14 @@ function ScrollerReleaseCallback(flags, hotspot_id)
     refresh()
 end  -- function ScrollerReleaseCallback
 
+-- true if a display line holds no real text yet (a lone timestamp doesn't count)
+local function line_is_empty(ls)
+    for i = 1, #ls do
+        if not ls[i].timestamp then return false end
+    end
+    return true
+end
+
 function fillBuffer(rawstyles, location)
 
 	local loc = location or nil
@@ -662,8 +701,17 @@ function fillBuffer(rawstyles, location)
     local styles = copytable.deep (rawstyles)
     local remove = table.remove
     local insert = table.insert
-    local text = GetLineText(rawstyles)
-    local urls = findURLs(text)
+    -- Where does each piece of text sit in the whole message, and where are its URLs? The URLs are recorded
+    -- on every display line the message wraps onto, so a URL split across lines stays one clickable link.
+    local urls = findAllURLs(GetLineText(rawstyles, true))
+    if (#urls == 0) then urls = nil end
+    local textpos = 1
+    for _, st in ipairs(styles) do
+        if (not st.timestamp) then
+            st.off = textpos
+            textpos = textpos + #st.text
+        end
+    end
     
     while #styles > 0 do
         if avail <= 0 then -- no room available? start new line
@@ -672,7 +720,7 @@ function fillBuffer(rawstyles, location)
                 remove (lines, 1)
             end -- if 
             avail = WINDOW_WIDTH - (TEXT_INSET * 2) - 9
-            line_styles = {}
+            line_styles = { urls = urls }
           
 			if (loc) then
 			    add_line( line_styles, beginning, loc )
@@ -697,10 +745,12 @@ function fillBuffer(rawstyles, location)
             -- look for trailing space (work backwards). remember where space is
             local col = style.length - 1
             local split_col
+            local hard_col -- widest point that fits, used to break an over-long URL even in word-wrap mode
             -- keep going until out of columns
             while col > 1 do
                 width = WindowTextWidth (Win, "bodyfont"..Win, style.text:sub (1, col)) 
                 if width <= avail then
+                    if (not hard_col) then hard_col = col end
                     if ((not split_col and not config_table.wrapwords)) then
                         split_col = col  -- in case no space found, this is where we can split
                     end -- if
@@ -713,6 +763,10 @@ function fillBuffer(rawstyles, location)
                 col = col - 1
             end -- while
 
+            if (not split_col and hard_col and urls and line_is_empty(line_styles)) then
+                split_col = hard_col -- nothing to break on and the line is empty: break inside the long URL
+            end
+
             -- if we found a place to split, use old style, and make it shorter. Also make a copy and put the rest in that
             if split_col then
                 line_styles[#line_styles+1] = style
@@ -721,11 +775,12 @@ function fillBuffer(rawstyles, location)
                 style.length = split_col 
                 style_copy.text = style_copy.text:sub (split_col + 1)
                 style_copy.length = #style_copy.text
+                style_copy.off = style.off and (style.off + split_col) or nil
                 insert (styles, 1, style_copy)
                 if (ts and config_table.tooltip) then
                     insert(styles, 1, ts)
                 end
-            elseif next (line_styles) == nil then
+            elseif line_is_empty(line_styles) then
                 line_styles[#line_styles + 1] = style
             else
                 insert (styles, 1, style)
@@ -1285,21 +1340,18 @@ function message_handler(name, line, wildcards, styles)
 	
 	-- Okay.. now we've tried all slaves, if we are still executing, it's not wanted to.. send it back to the main screen.
 	
+    local fulltext = GetLineText(styles)
+    local fullurls = findAllURLs(fulltext)
+    local textpos = 1
     for _, v in ipairs (styles) do
-        local urls = findURLs(v.text)
-        if (urls and urls.start) then -- Contains a hyperlink. Handle it.
-            local sStart = v.text:sub(1, urls.start-1)
-            local sEnd = v.text:sub(urls.stop+1, #v.text)
-            
-            if (sStart and urls.start ~= 1) then -- We have text before hyperlink. Print it.
-                ColourTell (RGBColourToName (v.textcolour),RGBColourToName (v.backcolour),sStart)
+        v.off = textpos
+        textpos = textpos + #v.text
+        for _, part in ipairs(split_style(v, fullurls)) do
+            if (part.url) then
+                Hyperlink(part.url.text, part.text, "Click to open", "blue", RGBColourToName(v.backcolour), 1)
+            else
+                ColourTell (RGBColourToName (v.textcolour),RGBColourToName (v.backcolour),part.text)
             end
-            Hyperlink(urls.text, urls.text, "Click to open", "blue", RGBColourToName(v.backcolour), 1)
-            if (sEnd) then -- We have text after the hyperlink. Print it.
-                ColourTell (RGBColourToName (v.textcolour),RGBColourToName (v.backcolour),sEnd)
-            end
-        else
-            ColourTell (RGBColourToName (v.textcolour),RGBColourToName (v.backcolour),v.text)
         end
     end 
     Note ("")  
@@ -1447,6 +1499,24 @@ function search(term)
         ColourNote("white", "", string.format("Search term %s not found.", term))
  end -- function
  
+
+-- Every URL in the text: {start, stop, text}. (findURLs below only reports the last one.)
+function findAllURLs(text)
+    local list = { }
+    local re = rex.new("(?:https?://|mailto:)\\S*[\\w/=@#*\\-\\?]")
+    if (re == nil or not text) then
+        return list
+    end
+    local init = 1
+    while (init <= #text) do
+        local s, e = re:exec(text, init)
+        if (not s) then break end
+        list[#list+1] = { start = s, stop = e, text = text:sub(s, e) }
+        init = e + 1
+    end
+    return list
+end -- function findAllURLs
+
  function findURLs(text)
 	local URLs = {}
 	local start, position = 0, 0
